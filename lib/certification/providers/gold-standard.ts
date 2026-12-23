@@ -1,351 +1,204 @@
 import { z } from 'zod';
+import { ProviderResponseError } from '../errors';
+import type { ProviderHttpClient } from '../http-client';
 import type {
-  CertificationProviderAdapter,
+  CertificationDocument,
   CertificationProject,
-  CertificationCredit,
-  RenewalDocument,
-  ProviderProjectResponse,
-  ProviderCreditResponse,
-  ProviderRenewalResponse,
+  CertificationProjectStatus,
+  CertificationProviderAdapter,
+  ProviderCredit,
+  ProviderCreditStatus,
+  ProviderRenewal,
+  RenewalStatus,
 } from '../types';
 
-// ---------------------------------------------------------------------------
-// Zod schemas for Gold Standard API responses
-// ---------------------------------------------------------------------------
+export const GOLD_STANDARD_PROVIDER_NAME = 'gold-standard' as const;
 
-export const goldStandardProjectSchema = z.object({
-  id: z.string(),
-  project_id: z.string(),
-  name: z.string(),
-  description: z.string().optional().nullable(),
-  country: z.string().optional().nullable(),
-  region: z.string().optional().nullable(),
-  project_type: z.string().optional().nullable(),
-  methodology: z.string().optional().nullable(),
-  status: z.string(),
-  registration_date: z.string().optional().nullable(),
-  validation_date: z.string().optional().nullable(),
-  crediting_period_start: z.string().optional().nullable(),
-  crediting_period_end: z.string().optional().nullable(),
-  developer: z.string().optional().nullable(),
-  website: z.string().optional().nullable(),
-  sdg_goals: z.array(z.number()).optional().nullable(),
-  estimated_annual_reductions: z.number().optional().nullable(),
-  total_credits_issued: z.number().optional().nullable(),
+const nullableDate = z.string().datetime({ offset: true }).nullable().optional();
+
+const documentSchema = z.object({
+  documentId: z.string().min(1),
+  category: z.string().min(1),
+  title: z.string().min(1),
+  reviewStatus: z.string().optional(),
+  publishedAt: nullableDate,
+  validUntil: nullableDate,
+  downloadUrl: z.string().url().nullable().optional(),
 });
 
-export const goldStandardCreditSchema = z.object({
-  id: z.string(),
-  serial_number: z.string(),
-  project_id: z.string(),
-  vintage: z.number(),
-  quantity: z.number(),
-  status: z.string(),
-  issuance_date: z.string().optional().nullable(),
-  retirement_date: z.string().optional().nullable(),
-  beneficiary: z.string().optional().nullable(),
-  product: z.string().optional().nullable(),
-  registry_url: z.string().optional().nullable(),
+const projectSchema = z.object({
+  project: z.object({
+    projectId: z.string().min(1),
+    title: z.string().min(1),
+    lifecycleStatus: z.string().min(1),
+    country: z.string().length(2).nullable().optional(),
+    methodology: z
+      .object({ code: z.string().min(1), title: z.string().min(1).nullable().optional() })
+      .nullable()
+      .optional(),
+    developer: z
+      .union([z.string().min(1), z.object({ name: z.string().min(1) })])
+      .nullable()
+      .optional(),
+    creditingPeriod: z.object({ start: nullableDate, end: nullableDate }).nullable().optional(),
+    credits: z
+      .object({
+        issued: z.number().nonnegative(),
+        available: z.number().nonnegative(),
+        retired: z.number().nonnegative(),
+      })
+      .optional(),
+    files: z.array(documentSchema).optional(),
+    modifiedAt: nullableDate,
+  }),
 });
 
-export const goldStandardRenewalSchema = z.object({
-  id: z.string(),
-  project_id: z.string(),
-  renewal_type: z.string(),
-  status: z.string(),
-  due_date: z.string().optional().nullable(),
-  submitted_date: z.string().optional().nullable(),
-  approved_date: z.string().optional().nullable(),
-  documents: z
-    .array(
-      z.object({
-        id: z.string(),
-        name: z.string(),
-        type: z.string().optional().nullable(),
-        url: z.string(),
-        uploaded_at: z.string().optional().nullable(),
-      }),
-    )
-    .optional()
-    .nullable(),
+const creditSchema = z.object({
+  serialNumber: z.string().min(1),
+  projectId: z.string().min(1),
+  status: z.string().min(1),
+  vintage: z.number().int().min(1900).max(2200).nullable().optional(),
+  quantity: z.number().positive(),
+  unit: z.string().min(1),
+  issuedAt: nullableDate,
+  retiredAt: nullableDate,
 });
 
-export const goldStandardProjectListSchema = z.object({
-  data: z.array(goldStandardProjectSchema),
-  total: z.number().optional(),
-  page: z.number().optional(),
-  page_size: z.number().optional(),
+const renewalSchema = z.object({
+  projectId: z.string().min(1),
+  status: z.string().min(1),
+  dueAt: nullableDate,
+  submittedAt: nullableDate,
+  reviewedAt: nullableDate,
+  documents: z.array(documentSchema).optional(),
 });
 
-export const goldStandardCreditListSchema = z.object({
-  data: z.array(goldStandardCreditSchema),
-  total: z.number().optional(),
-  page: z.number().optional(),
-  page_size: z.number().optional(),
-});
-
-export type GoldStandardProjectResponse = z.infer<typeof goldStandardProjectSchema>;
-export type GoldStandardCreditResponse = z.infer<typeof goldStandardCreditSchema>;
-export type GoldStandardRenewalResponse = z.infer<typeof goldStandardRenewalSchema>;
-
-// ---------------------------------------------------------------------------
-// Status mapping
-// ---------------------------------------------------------------------------
-
-export type CertificationStatus =
-  | 'active'
-  | 'pending'
-  | 'suspended'
-  | 'withdrawn'
-  | 'retired'
-  | 'unknown';
-
-const PROJECT_STATUS_MAP: Record<string, CertificationStatus> = {
-  registered: 'active',
-  active: 'active',
-  certified: 'active',
-  'under validation': 'pending',
-  'under review': 'pending',
-  'pending registration': 'pending',
-  'request for registration': 'pending',
-  suspended: 'suspended',
-  'on hold': 'suspended',
-  withdrawn: 'withdrawn',
-  cancelled: 'withdrawn',
-  rejected: 'withdrawn',
-  retired: 'retired',
-};
-
-const CREDIT_STATUS_MAP: Record<string, CertificationStatus> = {
-  issued: 'active',
-  active: 'active',
-  available: 'active',
-  pending: 'pending',
-  'pending issuance': 'pending',
-  retired: 'retired',
-  cancelled: 'withdrawn',
-  withdrawn: 'withdrawn',
-  suspended: 'suspended',
-};
-
-export function mapProjectStatus(status: string | null | undefined): CertificationStatus {
-  if (!status) return 'unknown';
-  return PROJECT_STATUS_MAP[status.trim().toLowerCase()] ?? 'unknown';
+function projectStatus(status: string): CertificationProjectStatus {
+  const value = status.toLowerCase().replace(/[\s-]+/g, '_');
+  if (value.includes('validation') || value.includes('listing')) return 'validation';
+  if (['registered', 'certified'].includes(value)) return 'registered';
+  if (['active', 'verified', 'issued'].includes(value)) return 'active';
+  if (['suspended', 'on_hold', 'frozen'].includes(value)) return 'suspended';
+  if (['completed', 'inactive', 'closed'].includes(value)) return 'completed';
+  if (['cancelled', 'canceled', 'withdrawn', 'rejected'].includes(value)) return 'cancelled';
+  return 'unknown';
 }
 
-export function mapCreditStatus(status: string | null | undefined): CertificationStatus {
-  if (!status) return 'unknown';
-  return CREDIT_STATUS_MAP[status.trim().toLowerCase()] ?? 'unknown';
+function creditStatus(status: string): ProviderCreditStatus {
+  const value = status.toLowerCase();
+  if (['active', 'available', 'issued'].includes(value)) return 'active';
+  if (value === 'retired') return 'retired';
+  if (['cancelled', 'canceled', 'invalidated'].includes(value)) return 'cancelled';
+  if (['pending', 'requested', 'reserved'].includes(value)) return 'pending';
+  return 'unknown';
 }
 
-// ---------------------------------------------------------------------------
-// Mapping helpers
-// ---------------------------------------------------------------------------
+function renewalStatus(status: string): RenewalStatus {
+  const value = status.toLowerCase().replace(/[\s-]+/g, '_');
+  if (['not_due', 'current'].includes(value)) return 'not_due';
+  if (value === 'due') return 'due';
+  if (value === 'overdue') return 'overdue';
+  if (['submitted', 'under_review', 'in_review'].includes(value)) return 'submitted';
+  if (['accepted', 'approved'].includes(value)) return 'accepted';
+  if (['rejected', 'changes_requested'].includes(value)) return 'rejected';
+  return 'unknown';
+}
 
-function mapProject(raw: GoldStandardProjectResponse): CertificationProject {
+function documentStatus(status?: string): CertificationDocument['status'] {
+  const value = status?.toLowerCase();
+  if (value === 'required') return 'required';
+  if (['submitted', 'under_review', 'in_review', 'under review'].includes(value ?? ''))
+    return 'submitted';
+  if (['accepted', 'approved'].includes(value ?? '')) return 'accepted';
+  if (['rejected', 'changes_requested'].includes(value ?? '')) return 'rejected';
+  return 'unknown';
+}
+
+function mapDocument(document: z.infer<typeof documentSchema>): CertificationDocument {
   return {
-    provider: 'gold_standard',
-    externalId: raw.id,
-    registryId: raw.project_id,
-    name: raw.name,
-    description: raw.description ?? null,
-    country: raw.country ?? null,
-    region: raw.region ?? null,
-    projectType: raw.project_type ?? null,
-    methodology: raw.methodology ?? null,
-    status: mapProjectStatus(raw.status),
-    rawStatus: raw.status,
-    registrationDate: raw.registration_date ?? null,
-    validationDate: raw.validation_date ?? null,
-    creditingPeriodStart: raw.crediting_period_start ?? null,
-    creditingPeriodEnd: raw.crediting_period_end ?? null,
-    developer: raw.developer ?? null,
-    website: raw.website ?? null,
-    sdgGoals: raw.sdg_goals ?? [],
-    estimatedAnnualReductions: raw.estimated_annual_reductions ?? null,
-    totalCreditsIssued: raw.total_credits_issued ?? null,
-    metadata: raw,
+    externalId: document.documentId,
+    type: document.category,
+    name: document.title,
+    status: documentStatus(document.reviewStatus),
+    issuedAt: document.publishedAt ?? null,
+    expiresAt: document.validUntil ?? null,
+    sourceUrl: document.downloadUrl ?? null,
   };
 }
 
-function mapCredit(raw: GoldStandardCreditResponse): CertificationCredit {
-  return {
-    provider: 'gold_standard',
-    externalId: raw.id,
-    serialNumber: raw.serial_number,
-    projectExternalId: raw.project_id,
-    vintage: raw.vintage,
-    quantity: raw.quantity,
-    status: mapCreditStatus(raw.status),
-    rawStatus: raw.status,
-    issuanceDate: raw.issuance_date ?? null,
-    retirementDate: raw.retirement_date ?? null,
-    beneficiary: raw.beneficiary ?? null,
-    product: raw.product ?? null,
-    registryUrl: raw.registry_url ?? null,
-    metadata: raw,
-  };
+function developerName(
+  developer: z.infer<typeof projectSchema.shape.project.shape.developer>
+): string | null {
+  if (!developer) return null;
+  if (typeof developer === 'string') return developer;
+  return developer.name;
 }
 
-function mapRenewalDocument(
-  projectId: string,
-  doc: NonNullable<GoldStandardRenewalResponse['documents']>[number],
-): RenewalDocument {
-  return {
-    provider: 'gold_standard',
-    externalId: doc.id,
-    projectExternalId: projectId,
-    name: doc.name,
-    documentType: doc.type ?? 'renewal',
-    url: doc.url,
-    uploadedAt: doc.uploaded_at ?? null,
-  };
+function validated<T>(
+  schema: z.ZodType<T>,
+  value: unknown,
+  map: (parsed: T) => CertificationProject | ProviderCredit | ProviderRenewal
+) {
+  const parsed = schema.safeParse(value);
+  if (!parsed.success) throw new ProviderResponseError(GOLD_STANDARD_PROVIDER_NAME);
+  return map(parsed.data);
 }
-
-function mapRenewal(raw: GoldStandardRenewalResponse): {
-  externalId: string;
-  projectExternalId: string;
-  renewalType: string;
-  status: CertificationStatus;
-  rawStatus: string;
-  dueDate: string | null;
-  submittedDate: string | null;
-  approvedDate: string | null;
-  documents: RenewalDocument[];
-} {
-  return {
-    externalId: raw.id,
-    projectExternalId: raw.project_id,
-    renewalType: raw.renewal_type,
-    status: mapProjectStatus(raw.status),
-    rawStatus: raw.status,
-    dueDate: raw.due_date ?? null,
-    submittedDate: raw.submitted_date ?? null,
-    approvedDate: raw.approved_date ?? null,
-    documents: (raw.documents ?? []).map((doc) => mapRenewalDocument(raw.project_id, doc)),
-  };
-}
-
-// ---------------------------------------------------------------------------
-// Client
-// ---------------------------------------------------------------------------
-
-export interface GoldStandardClientConfig {
-  apiKey: string;
-  baseUrl?: string;
-  fetchImpl?: typeof fetch;
-}
-
-const DEFAULT_BASE_URL = 'https://api.goldstandard.org/v1';
 
 export class GoldStandardClient implements CertificationProviderAdapter {
-  readonly provider = 'gold_standard' as const;
+  readonly provider = GOLD_STANDARD_PROVIDER_NAME;
 
-  private readonly apiKey: string;
-  private readonly baseUrl: string;
-  private readonly fetchImpl: typeof fetch;
-
-  constructor(config: GoldStandardClientConfig) {
-    if (!config.apiKey) {
-      throw new Error('GoldStandardClient requires an apiKey');
-    }
-    this.apiKey = config.apiKey;
-    this.baseUrl = (config.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, '');
-    this.fetchImpl = config.fetchImpl ?? fetch;
-  }
-
-  private async request<T>(path: string, schema: z.ZodType<T>): Promise<T> {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${this.apiKey}`,
-        Accept: 'application/json',
-      },
-    });
-
-    if (!response.ok) {
-      throw new Error(
-        `Gold Standard API request failed (${response.status} ${response.statusText}) for ${path}`,
-      );
-    }
-
-    const json = await response.json();
-    return schema.parse(json);
-  }
+  constructor(private readonly http: ProviderHttpClient) {}
 
   async getProject(projectId: string): Promise<CertificationProject> {
-    const raw = await this.request(
-      `/projects/${encodeURIComponent(projectId)}`,
-      goldStandardProjectSchema,
-    );
-    return mapProject(raw);
+    const response = await this.http.getJson(`projects/${encodeURIComponent(projectId)}`);
+    return validated(projectSchema, response, (wrapper) => {
+      const project = wrapper.project;
+      return {
+        provider: GOLD_STANDARD_PROVIDER_NAME,
+        projectId: project.projectId,
+        name: project.title,
+        status: projectStatus(project.lifecycleStatus),
+        countryCode: project.country?.toUpperCase() ?? null,
+        methodologyId: project.methodology?.code ?? null,
+        methodologyName: project.methodology?.title ?? null,
+        proponent: developerName(project.developer),
+        creditingPeriodStart: project.creditingPeriod?.start ?? null,
+        creditingPeriodEnd: project.creditingPeriod?.end ?? null,
+        issuedCredits: project.credits?.issued ?? 0,
+        availableCredits: project.credits?.available ?? 0,
+        retiredCredits: project.credits?.retired ?? 0,
+        documents: (project.files ?? []).map(mapDocument),
+        providerUpdatedAt: project.modifiedAt ?? null,
+        syncedAt: new Date().toISOString(),
+      };
+    }) as CertificationProject;
   }
 
-  async listProjects(params?: {
-    page?: number;
-    pageSize?: number;
-    status?: string;
-  }): Promise<CertificationProject[]> {
-    const query = new URLSearchParams();
-    if (params?.page !== undefined) query.set('page', String(params.page));
-    if (params?.pageSize !== undefined) query.set('page_size', String(params.pageSize));
-    if (params?.status) query.set('status', params.status);
-    const suffix = query.toString() ? `?${query.toString()}` : '';
-
-    const raw = await this.request(`/projects${suffix}`, goldStandardProjectListSchema);
-    return raw.data.map(mapProject);
+  async getCredit(serialNumber: string): Promise<ProviderCredit> {
+    const response = await this.http.getJson(`credits/${encodeURIComponent(serialNumber)}`);
+    return validated(creditSchema, response, (credit) => ({
+      provider: GOLD_STANDARD_PROVIDER_NAME,
+      projectId: credit.projectId,
+      serialNumber: credit.serialNumber,
+      status: creditStatus(credit.status),
+      vintage: credit.vintage ?? null,
+      quantity: credit.quantity,
+      unit: credit.unit,
+      issuedAt: credit.issuedAt ?? null,
+      retiredAt: credit.retiredAt ?? null,
+    })) as ProviderCredit;
   }
 
-  async getCredit(creditId: string): Promise<CertificationCredit> {
-    const raw = await this.request(
-      `/credits/${encodeURIComponent(creditId)}`,
-      goldStandardCreditSchema,
-    );
-    return mapCredit(raw);
+  async getRenewal(projectId: string): Promise<ProviderRenewal> {
+    const response = await this.http.getJson(`projects/${encodeURIComponent(projectId)}/renewal`);
+    return validated(renewalSchema, response, (renewal) => ({
+      provider: GOLD_STANDARD_PROVIDER_NAME,
+      projectId: renewal.projectId,
+      status: renewalStatus(renewal.status),
+      dueAt: renewal.dueAt ?? null,
+      submittedAt: renewal.submittedAt ?? null,
+      reviewedAt: renewal.reviewedAt ?? null,
+      documents: (renewal.documents ?? []).map(mapDocument),
+    })) as ProviderRenewal;
   }
-
-  async listCredits(params: {
-    projectId?: string;
-    vintage?: number;
-    page?: number;
-    pageSize?: number;
-  }): Promise<CertificationCredit[]> {
-    const query = new URLSearchParams();
-    if (params.projectId) query.set('project_id', params.projectId);
-    if (params.vintage !== undefined) query.set('vintage', String(params.vintage));
-    if (params.page !== undefined) query.set('page', String(params.page));
-    if (params.pageSize !== undefined) query.set('page_size', String(params.pageSize));
-    const suffix = query.toString() ? `?${query.toString()}` : '';
-
-    const raw = await this.request(`/credits${suffix}`, goldStandardCreditListSchema);
-    return raw.data.map(mapCredit);
-  }
-
-  async verifyCredit(serialNumber: string): Promise<CertificationCredit | null> {
-    const query = new URLSearchParams({ serial_number: serialNumber });
-    const raw = await this.request(
-      `/credits?${query.toString()}`,
-      goldStandardCreditListSchema,
-    );
-    const match = raw.data.find((c) => c.serial_number === serialNumber);
-    return match ? mapCredit(match) : null;
-  }
-
-  async getRenewal(projectId: string): Promise<ReturnType<typeof mapRenewal> | null> {
-    const raw = await this.request(
-      `/projects/${encodeURIComponent(projectId)}/renewals`,
-      z.union([goldStandardRenewalSchema, z.array(goldStandardRenewalSchema)]),
-    );
-    const renewal = Array.isArray(raw) ? raw[0] : raw;
-    return renewal ? mapRenewal(renewal) : null;
-  }
-
-  async getRenewalDocuments(projectId: string): Promise<RenewalDocument[]> {
-    const renewal = await this.getRenewal(projectId);
-    return renewal?.documents ?? [];
-  }
-}
-
-export function createGoldStandardClient(config: GoldStandardClientConfig): GoldStandardClient {
-  return new GoldStandardClient(config);
 }
